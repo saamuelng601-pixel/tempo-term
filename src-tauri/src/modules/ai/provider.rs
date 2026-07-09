@@ -17,18 +17,54 @@ pub struct ProviderRequest {
     pub body: Value,
 }
 
-/// Allow https everywhere, and plain http only for loopback hosts so local
-/// model servers (Ollama, LM Studio) work without opening an SSRF hole.
+/// Hosts the AI proxy may send a provider key to. Cloud endpoints are pinned so
+/// a compromised webview cannot point `ai_chat` at an attacker host and
+/// exfiltrate the key the backend injects. Loopback is always allowed for local
+/// model servers (Ollama, LM Studio). To use a self-hosted / other
+/// OpenAI-compatible endpoint, add its host here.
+const ALLOWED_HOSTS: &[&str] = &[
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "api.groq.com",
+    "api.deepseek.com",
+    "openrouter.ai",
+    // add your own trusted endpoint host(s) here, e.g. "llm.example.internal"
+];
+
+/// Lowercased host (no userinfo, no port) of an `http(s)://…` URL.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // drop any `user:pass@` prefix, then the `:port` suffix
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("") // IPv6 literal, e.g. [::1]
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn is_loopback(host: &str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+/// Permit only pinned provider hosts over https, or loopback (http/https) for
+/// local model servers. A hijacked `base_url` to any other host is refused so
+/// the injected API key cannot be shipped off-box.
 pub fn is_allowed_url(url: &str) -> bool {
-    if let Some(rest) = url.strip_prefix("https://") {
-        return !rest.is_empty();
+    let is_https = url.starts_with("https://");
+    if !is_https && !url.starts_with("http://") {
+        return false;
     }
-    if let Some(rest) = url.strip_prefix("http://") {
-        return rest.starts_with("localhost")
-            || rest.starts_with("127.0.0.1")
-            || rest.starts_with("[::1]");
+    match url_host(url) {
+        Some(host) if is_loopback(&host) => true,
+        Some(host) => is_https && ALLOWED_HOSTS.contains(&host.as_str()),
+        None => false,
     }
-    false
 }
 
 fn trim_base(base_url: &str) -> &str {
@@ -162,10 +198,22 @@ mod tests {
     }
 
     #[test]
-    fn allows_https_and_loopback_http_only() {
-        assert!(is_allowed_url("https://api.openai.com/v1"));
+    fn allows_pinned_hosts_and_loopback_only() {
+        // pinned provider hosts over https
+        assert!(is_allowed_url("https://api.openai.com/v1/chat/completions"));
+        assert!(is_allowed_url("https://api.anthropic.com/v1/messages"));
+        assert!(is_allowed_url(
+            "https://generativelanguage.googleapis.com/v1beta/x?key=k"
+        ));
+        // loopback local model servers (http or https)
         assert!(is_allowed_url("http://localhost:11434/v1"));
         assert!(is_allowed_url("http://127.0.0.1:1234/v1"));
+        assert!(is_allowed_url("http://[::1]:1234/v1"));
+        // refused: unpinned https host — this is the exfil hole being closed
+        assert!(!is_allowed_url("https://evil.example.com/v1"));
+        // refused: suffix / look-alike trick on a pinned host
+        assert!(!is_allowed_url("https://api.openai.com.attacker.com/v1"));
+        // refused: non-loopback http, unknown scheme, empty host
         assert!(!is_allowed_url("http://example.com"));
         assert!(!is_allowed_url("ftp://example.com"));
         assert!(!is_allowed_url("https://"));
