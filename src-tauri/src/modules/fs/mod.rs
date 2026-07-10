@@ -83,3 +83,49 @@ pub fn fs_reveal(path: String) -> Result<(), String> {
     guard_path(&path, Access::Read)?;
     ops::reveal(&path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("tempoterm-fs-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn read_and_grep_do_not_surface_non_allowlisted_ssh_content() {
+        let root = scratch("ssh-read-grep");
+        let private_key = root.join(".ssh").join("github");
+        let public_key = root.join(".ssh").join("id_ed25519.pub");
+        let config = root.join(".ssh").join("config");
+        write(&private_key, "needle private key");
+        write(&public_key, "needle public key");
+        write(&config, "needle safe config");
+
+        assert!(fs_read_file(private_key.to_string_lossy().into_owned()).is_err());
+        assert!(fs_read_file(public_key.to_string_lossy().into_owned()).is_err());
+        assert_eq!(
+            fs_read_file(config.to_string_lossy().into_owned()).unwrap(),
+            "needle safe config"
+        );
+
+        let matches = fs_grep(root.to_string_lossy().into_owned(), "needle".to_string(), None)
+            .unwrap();
+        assert!(matches.iter().all(|m| m.path != private_key.to_string_lossy()));
+        assert!(matches.iter().all(|m| m.path != public_key.to_string_lossy()));
+        assert!(matches.iter().any(|m| m.path == config.to_string_lossy()));
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

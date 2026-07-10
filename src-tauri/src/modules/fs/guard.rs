@@ -22,8 +22,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
-/// What the caller is about to do with the path. Reads only need to be blocked
-/// for crown-jewel secrets; writes are additionally blocked inside `.ssh`.
+/// What the caller is about to do with the path. Reads block crown-jewel secrets
+/// and private SSH material; writes are additionally blocked inside `.ssh`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Access {
     /// Reading a file's contents (fs_read_file, surfaced fs_grep matches,
@@ -84,21 +84,11 @@ fn has_dir(p: &Path, dir: &str) -> bool {
         .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(dir))
 }
 
-/// True if `name` is an SSH *private* key filename. Public `.pub` keys are fine.
-fn is_ssh_private_key(name: &str) -> bool {
-    (name.starts_with("id_rsa")
-        || name.starts_with("id_ed25519")
-        || name.starts_with("id_ecdsa")
-        || name.starts_with("id_dsa"))
-        && !name.ends_with(".pub")
-}
-
 /// Crown-jewel secrets: blocked for BOTH read and write. Leaking or losing any
 /// of these is high-impact, and none is something you'd normally open as text
 /// in this editor.
 fn is_crown_jewel(resolved: &Path, name: &str) -> bool {
-    is_ssh_private_key(name)
-        || has_dir(resolved, ".gnupg")                        // GPG private keyring
+    has_dir(resolved, ".gnupg")                        // GPG private keyring
         || (has_dir(resolved, ".aws") && name == "credentials")
         || name == ".git-credentials"                          // plaintext git creds
         || name == ".netrc"
@@ -108,12 +98,23 @@ fn is_crown_jewel(resolved: &Path, name: &str) -> bool {
         || (has_dir(resolved, "keychains") && has_dir(resolved, "library")) // macOS keychain db
 }
 
-/// Files that may be READ (e.g. viewing `~/.ssh/config`) but must not be
-/// created, overwritten, moved or deleted by a stray invoke — silently
-/// overwriting `authorized_keys` (key implant) or `config` (ProxyCommand RCE)
-/// is a real escalation, so all writes inside `.ssh` are refused.
+/// A `.ssh` read is safe only for these direct children. Private keys commonly
+/// have arbitrary names, so filename-pattern matching is not a safe denylist.
+fn is_allowed_ssh_read(resolved: &Path, name: &str) -> bool {
+    resolved
+        .parent()
+        .is_some_and(|parent| lc_name(parent) == ".ssh")
+        && (name == "config" || name == "known_hosts")
+}
+
+/// All writes inside `.ssh` are refused. Reads are refused too, except for the
+/// explicit non-secret allowlist above.
 fn is_write_protected(resolved: &Path) -> bool {
     has_dir(resolved, ".ssh")
+}
+
+fn is_read_protected(resolved: &Path, name: &str) -> bool {
+    has_dir(resolved, ".ssh") && !is_allowed_ssh_read(resolved, name)
 }
 
 /// Refuse `access` to `path` if it names a protected secret. Ok(()) means the
@@ -121,8 +122,9 @@ fn is_write_protected(resolved: &Path) -> bool {
 pub fn guard_path(path: &str, access: Access) -> Result<(), String> {
     let resolved = resolve(path);
     let name = lc_name(&resolved);
-    let blocked =
-        is_crown_jewel(&resolved, &name) || (access == Access::Write && is_write_protected(&resolved));
+    let blocked = is_crown_jewel(&resolved, &name)
+        || (access == Access::Write && is_write_protected(&resolved))
+        || (access == Access::Read && is_read_protected(&resolved, &name));
     if blocked {
         Err("access to this path is blocked for security".to_string())
     } else {
@@ -164,16 +166,26 @@ mod tests {
     }
 
     #[test]
-    fn blocks_ssh_private_key_read_and_write_but_allows_pub() {
+    fn ssh_reads_allow_only_config_and_known_hosts() {
         let d = scratch("ssh");
-        let key = d.join(".ssh").join("id_ed25519");
+        let key = d.join(".ssh").join("github");
+        let config = d.join(".ssh").join("config");
+        let known_hosts = d.join(".ssh").join("known_hosts");
         let pubkey = d.join(".ssh").join("id_ed25519.pub");
         touch(&key);
+        touch(&config);
+        touch(&known_hosts);
         touch(&pubkey);
+        // Arbitrary key names and public-key files under .ssh are not readable.
         assert!(guard_path(&s(&key), Access::Read).is_err());
         assert!(guard_path(&s(&key), Access::Write).is_err());
-        // the public key is not secret and stays readable
-        assert!(guard_path(&s(&pubkey), Access::Read).is_ok());
+        assert!(guard_path(&s(&config), Access::Read).is_ok());
+        assert!(guard_path(&s(&known_hosts), Access::Read).is_ok());
+        assert!(guard_path(&s(&pubkey), Access::Read).is_err());
+        // Writes remain blocked even for the readable entries.
+        assert!(guard_path(&s(&config), Access::Write).is_err());
+        assert!(guard_path(&s(&known_hosts), Access::Write).is_err());
+        assert!(guard_path(&s(&pubkey), Access::Write).is_err());
     }
 
     #[test]
@@ -183,9 +195,9 @@ mod tests {
         let authk = d.join(".ssh").join("authorized_keys");
         touch(&cfg);
         touch(&authk);
-        // reading ssh config / authorized_keys is allowed (a dev may want to view it)
+        // Only config is readable; authorized_keys is not in the allowlist.
         assert!(guard_path(&s(&cfg), Access::Read).is_ok());
-        assert!(guard_path(&s(&authk), Access::Read).is_ok());
+        assert!(guard_path(&s(&authk), Access::Read).is_err());
         // but a stray invoke must not overwrite or delete them
         assert!(guard_path(&s(&cfg), Access::Write).is_err());
         assert!(guard_path(&s(&authk), Access::Write).is_err());
@@ -265,7 +277,7 @@ mod tests {
     #[test]
     fn is_readable_matches_read_guard() {
         let d = scratch("readable");
-        let secret = d.join(".ssh").join("id_rsa");
+        let secret = d.join(".ssh").join("github");
         let plain = d.join("notes.txt");
         touch(&secret);
         touch(&plain);
